@@ -232,5 +232,6 @@ jobs:
         run: |
           cp proj/app/build/outputs/apk/debug/app-debug.apk StepWriter.apk
           gh release create "build-${{ github.run_number }}" StepWriter.apk \
+            --repo "${{ github.repository }}" \
             --title "Step Writer build ${{ github.run_number }}" \
             --notes "Debug APK"
