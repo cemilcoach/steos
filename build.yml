@@ -1,0 +1,236 @@
+name: Build Step Writer APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Projeyi olustur
+        run: |
+          mkdir -p proj/app/src/main/java/com/example/stepwriter
+          cd proj
+
+          cat > settings.gradle.kts <<'EOF_SETTINGS'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "StepWriter"
+          include(":app")
+          EOF_SETTINGS
+
+          cat > build.gradle.kts <<'EOF_ROOT'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF_ROOT
+
+          cat > app/build.gradle.kts <<'EOF_APP'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.stepwriter"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.example.stepwriter"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.health.connect:connect-client:1.1.0")
+              implementation("androidx.activity:activity-ktx:1.9.3")
+              implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+          }
+          EOF_APP
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF_MANIFEST'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.health.READ_STEPS" />
+              <uses-permission android:name="android.permission.health.WRITE_STEPS" />
+              <queries>
+                  <package android:name="com.google.android.apps.healthdata" />
+              </queries>
+              <application
+                  android:label="Step Writer"
+                  android:theme="@android:style/Theme.DeviceDefault.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />
+                      </intent-filter>
+                  </activity>
+                  <activity-alias
+                      android:name="ViewPermissionUsageActivity"
+                      android:exported="true"
+                      android:targetActivity=".MainActivity"
+                      android:permission="android.permission.START_VIEW_PERMISSION_USAGE">
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW_PERMISSION_USAGE" />
+                          <category android:name="android.intent.category.HEALTH_PERMISSIONS" />
+                      </intent-filter>
+                  </activity-alias>
+              </application>
+          </manifest>
+          EOF_MANIFEST
+
+          cat > app/src/main/java/com/example/stepwriter/MainActivity.kt <<'EOF_KT'
+          package com.example.stepwriter
+
+          import android.os.Bundle
+          import android.text.InputType
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import androidx.activity.ComponentActivity
+          import androidx.health.connect.client.HealthConnectClient
+          import androidx.health.connect.client.PermissionController
+          import androidx.health.connect.client.permission.HealthPermission
+          import androidx.health.connect.client.records.StepsRecord
+          import androidx.health.connect.client.records.metadata.Metadata
+          import androidx.health.connect.client.request.AggregateRequest
+          import androidx.health.connect.client.time.TimeRangeFilter
+          import androidx.lifecycle.lifecycleScope
+          import kotlinx.coroutines.launch
+          import java.time.Instant
+          import java.time.LocalDate
+          import java.time.LocalDateTime
+          import java.time.ZoneId
+
+          class MainActivity : ComponentActivity() {
+
+              private val perms = setOf(
+                  HealthPermission.getReadPermission(StepsRecord::class),
+                  HealthPermission.getWritePermission(StepsRecord::class)
+              )
+              private lateinit var status: TextView
+              private lateinit var input: EditText
+              private var client: HealthConnectClient? = null
+
+              private val requestPerms = registerForActivityResult(
+                  PermissionController.createRequestPermissionResultContract()
+              ) { granted ->
+                  status.text = if (granted.containsAll(perms)) "Izin verildi." else "Izin verilmedi."
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (24 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad * 2, pad, pad)
+                  }
+                  status = TextView(this).apply { textSize = 16f }
+                  input = EditText(this).apply {
+                      hint = "Eklenecek adim sayisi (or. 5000)"
+                      inputType = InputType.TYPE_CLASS_NUMBER
+                  }
+                  val bPerm = Button(this).apply { text = "1) Izin ver" }
+                  val bAdd = Button(this).apply { text = "2) Adim ekle" }
+                  val bShow = Button(this).apply { text = "Bugunku toplami goster" }
+                  listOf(input, bPerm, bAdd, bShow, status).forEach { root.addView(it) }
+                  setContentView(root)
+
+                  when (HealthConnectClient.getSdkStatus(this)) {
+                      HealthConnectClient.SDK_AVAILABLE -> client = HealthConnectClient.getOrCreate(this)
+                      else -> status.text = "Health Connect yok ya da guncelleme gerekiyor. Play Store'dan 'Health Connect' kur/guncelle."
+                  }
+
+                  bPerm.setOnClickListener { requestPerms.launch(perms) }
+                  bAdd.setOnClickListener {
+                      val n = input.text.toString().toLongOrNull()
+                      if (n == null || n <= 0) { status.text = "Gecerli bir sayi gir."; return@setOnClickListener }
+                      lifecycleScope.launch {
+                          try { addSteps(n); status.text = "$n adim eklendi."; }
+                          catch (e: Exception) { status.text = "Hata: ${e.message}" }
+                      }
+                  }
+                  bShow.setOnClickListener {
+                      lifecycleScope.launch {
+                          try { status.text = "Bugun toplam: ${todayTotal()} adim" }
+                          catch (e: Exception) { status.text = "Hata: ${e.message}" }
+                      }
+                  }
+              }
+
+              private suspend fun addSteps(total: Long) {
+                  val c = client ?: throw IllegalStateException("Health Connect hazir degil")
+                  val zone = ZoneId.systemDefault()
+                  val now = Instant.now()
+                  val offset = zone.rules.getOffset(now)
+                  val chunks = (total / 150).coerceIn(1, 48).toInt()
+                  val base = total / chunks
+                  val rem = total % chunks
+                  val records = (0 until chunks).mapNotNull { i ->
+                      val count = base + if (i < rem) 1 else 0
+                      if (count <= 0L) return@mapNotNull null
+                      val end = now.minusSeconds(180L * i)
+                      val start = end.minusSeconds(180)
+                      StepsRecord(
+                          count = count,
+                          startTime = start, startZoneOffset = offset,
+                          endTime = end, endZoneOffset = offset,
+                          metadata = Metadata.manualEntry()
+                      )
+                  }
+                  c.insertRecords(records)
+              }
+
+              private suspend fun todayTotal(): Long {
+                  val c = client ?: throw IllegalStateException("Health Connect hazir degil")
+                  val res = c.aggregate(
+                      AggregateRequest(
+                          metrics = setOf(StepsRecord.COUNT_TOTAL),
+                          timeRangeFilter = TimeRangeFilter.between(
+                              LocalDate.now().atStartOfDay(), LocalDateTime.now()
+                          )
+                      )
+                  )
+                  return res[StepsRecord.COUNT_TOTAL] ?: 0L
+              }
+          }
+          EOF_KT
+
+      - name: Derle
+        run: gradle -p proj assembleDebug -Pandroid.useAndroidX=true --no-daemon
+
+      - name: Release olarak yayinla (telefondan indirmek icin)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp proj/app/build/outputs/apk/debug/app-debug.apk StepWriter.apk
+          gh release create "build-${{ github.run_number }}" StepWriter.apk \
+            --title "Step Writer build ${{ github.run_number }}" \
+            --notes "Debug APK"
