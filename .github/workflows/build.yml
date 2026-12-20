@@ -24,8 +24,7 @@ jobs:
         run: |
           mkdir -p proj/app/src/main/java/com/example/stepwriter
           cd proj
-
-          cat > settings.gradle.kts <<'EOF_SETTINGS'
+          cat > settings.gradle.kts <<'EOF_F0'
           pluginManagement {
               repositories { google(); mavenCentral(); gradlePluginPortal() }
           }
@@ -34,16 +33,16 @@ jobs:
           }
           rootProject.name = "StepWriter"
           include(":app")
-          EOF_SETTINGS
+          EOF_F0
 
-          cat > build.gradle.kts <<'EOF_ROOT'
+          cat > build.gradle.kts <<'EOF_F1'
           plugins {
               id("com.android.application") version "8.9.1" apply false
               id("org.jetbrains.kotlin.android") version "2.0.21" apply false
           }
-          EOF_ROOT
+          EOF_F1
 
-          cat > app/build.gradle.kts <<'EOF_APP'
+          cat > app/build.gradle.kts <<'EOF_F2'
           plugins {
               id("com.android.application")
               id("org.jetbrains.kotlin.android")
@@ -55,8 +54,8 @@ jobs:
                   applicationId = "com.example.stepwriter"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "2.0"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -69,13 +68,17 @@ jobs:
               implementation("androidx.activity:activity-ktx:1.9.3")
               implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
           }
-          EOF_APP
+          EOF_F2
 
-          cat > app/src/main/AndroidManifest.xml <<'EOF_MANIFEST'
+          cat > app/src/main/AndroidManifest.xml <<'EOF_F3'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.health.READ_STEPS" />
               <uses-permission android:name="android.permission.health.WRITE_STEPS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
               <queries>
                   <package android:name="com.google.android.apps.healthdata" />
               </queries>
@@ -101,13 +104,187 @@ jobs:
                           <category android:name="android.intent.category.HEALTH_PERMISSIONS" />
                       </intent-filter>
                   </activity-alias>
+                  <service
+                      android:name=".StepService"
+                      android:exported="false"
+                      android:foregroundServiceType="dataSync" />
               </application>
           </manifest>
-          EOF_MANIFEST
+          EOF_F3
 
-          cat > app/src/main/java/com/example/stepwriter/MainActivity.kt <<'EOF_KT'
+          cat > app/src/main/java/com/example/stepwriter/StepService.kt <<'EOF_F4'
           package com.example.stepwriter
 
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.PowerManager
+          import androidx.health.connect.client.HealthConnectClient
+          import androidx.health.connect.client.records.StepsRecord
+          import androidx.health.connect.client.records.metadata.Device
+          import androidx.health.connect.client.records.metadata.Metadata
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.Job
+          import kotlinx.coroutines.SupervisorJob
+          import kotlinx.coroutines.cancel
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.flow.MutableStateFlow
+          import kotlinx.coroutines.launch
+          import java.time.Duration
+          import java.time.Instant
+          import java.time.ZoneId
+          import java.util.Random
+
+          object SimState {
+              val text = MutableStateFlow("Hazir.")
+          }
+
+          class StepService : Service() {
+
+              companion object {
+                  const val ACTION_STOP = "com.example.stepwriter.STOP"
+                  const val CHANNEL = "sim"
+                  const val NOTIF_ID = 1
+              }
+
+              private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+              private var job: Job? = null
+              private var wake: PowerManager.WakeLock? = null
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      finish("Durduruldu.")
+                      return START_NOT_STICKY
+                  }
+                  val total = intent?.getLongExtra("total", 0L) ?: 0L
+                  if (total <= 0L) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL, "Adim simulasyonu", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val first = buildNotification("Basliyor...")
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(NOTIF_ID, first, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                  } else {
+                      startForeground(NOTIF_ID, first)
+                  }
+                  val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                  wake?.let { if (it.isHeld) it.release() }
+                  wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "stepwriter:sim").also {
+                      it.acquire(total * 1000L + 10 * 60_000L)
+                  }
+                  job?.cancel()
+                  job = scope.launch {
+                      try {
+                          simulate(total)
+                      } catch (e: Exception) {
+                          finish("Hata: ${e.message}")
+                      }
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private suspend fun simulate(total: Long) {
+                  val client = HealthConnectClient.getOrCreate(this)
+                  val rnd = Random()
+                  val zone = ZoneId.systemDefault()
+                  val device = Device(
+                      manufacturer = Build.MANUFACTURER,
+                      model = Build.MODEL,
+                      type = Device.TYPE_PHONE
+                  )
+                  // Yuruyus temposu: dakikada ~88-124 adim, yavas yavas degisir.
+                  var cadence = 98.0 + rnd.nextDouble() * 14.0
+                  var done = 0L
+                  var carry = 0.0
+                  var lastEnd = Instant.now()
+                  SimState.text.value = "Basladi: 0 / $total"
+
+                  while (done < total) {
+                      delay(15_000L + rnd.nextInt(10_000))
+                      val now = Instant.now()
+                      cadence = (cadence + rnd.nextGaussian() * 3.0).coerceIn(88.0, 124.0)
+
+                      // Ara sira kisa duruslar (kirmizi isik, telefona bakmak vb.)
+                      if (rnd.nextDouble() < 0.06) {
+                          lastEnd = now
+                          continue
+                      }
+
+                      val secs = Duration.between(lastEnd, now).toMillis() / 1000.0
+                      carry += cadence * secs / 60.0 + rnd.nextGaussian() * 1.5
+                      var n = Math.floor(carry).toLong()
+                      if (n <= 0L) continue
+                      if (n > total - done) n = total - done
+                      carry -= n.toDouble()
+
+                      val offset = zone.rules.getOffset(now)
+                      client.insertRecords(
+                          listOf(
+                              StepsRecord(
+                                  count = n,
+                                  startTime = lastEnd,
+                                  startZoneOffset = offset,
+                                  endTime = now,
+                                  endZoneOffset = offset,
+                                  metadata = Metadata.autoRecorded(device)
+                              )
+                          )
+                      )
+                      done += n
+                      lastEnd = now
+
+                      val msg = "Adim: $done / $total"
+                      SimState.text.value = msg
+                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      nm.notify(NOTIF_ID, buildNotification(msg))
+                  }
+                  finish("Bitti: $total adim eklendi.")
+              }
+
+              private fun buildNotification(text: String): Notification {
+                  return Notification.Builder(this, CHANNEL)
+                      .setSmallIcon(android.R.drawable.ic_dialog_info)
+                      .setContentTitle("Adim simulasyonu")
+                      .setContentText(text)
+                      .setOngoing(true)
+                      .build()
+              }
+
+              private fun finish(msg: String) {
+                  job?.cancel()
+                  SimState.text.value = msg
+                  wake?.let { if (it.isHeld) it.release() }
+                  stopForeground(Service.STOP_FOREGROUND_REMOVE)
+                  stopSelf()
+              }
+
+              override fun onDestroy() {
+                  wake?.let { if (it.isHeld) it.release() }
+                  scope.cancel()
+                  super.onDestroy()
+              }
+          }
+          EOF_F4
+
+          cat > app/src/main/java/com/example/stepwriter/MainActivity.kt <<'EOF_F5'
+          package com.example.stepwriter
+
+          import android.Manifest
+          import android.content.Intent
+          import android.os.Build
           import android.os.Bundle
           import android.text.InputType
           import android.widget.Button
@@ -115,11 +292,11 @@ jobs:
           import android.widget.LinearLayout
           import android.widget.TextView
           import androidx.activity.ComponentActivity
+          import androidx.activity.result.contract.ActivityResultContracts
           import androidx.health.connect.client.HealthConnectClient
           import androidx.health.connect.client.PermissionController
           import androidx.health.connect.client.permission.HealthPermission
           import androidx.health.connect.client.records.StepsRecord
-          import androidx.health.connect.client.records.metadata.Metadata
           import androidx.health.connect.client.request.AggregateRequest
           import androidx.health.connect.client.time.TimeRangeFilter
           import androidx.lifecycle.lifecycleScope
@@ -127,7 +304,6 @@ jobs:
           import java.time.Instant
           import java.time.LocalDate
           import java.time.LocalDateTime
-          import java.time.ZoneId
 
           class MainActivity : ComponentActivity() {
 
@@ -139,10 +315,18 @@ jobs:
               private lateinit var input: EditText
               private var client: HealthConnectClient? = null
 
+              private val notifPerm = registerForActivityResult(
+                  ActivityResultContracts.RequestPermission()
+              ) { }
+
               private val requestPerms = registerForActivityResult(
                   PermissionController.createRequestPermissionResultContract()
               ) { granted ->
-                  status.text = if (granted.containsAll(perms)) "Izin verildi." else "Izin verilmedi."
+                  SimState.text.value =
+                      if (granted.containsAll(perms)) "Health Connect izni verildi." else "Izin verilmedi."
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
+                  }
               }
 
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -154,74 +338,94 @@ jobs:
                   }
                   status = TextView(this).apply { textSize = 16f }
                   input = EditText(this).apply {
-                      hint = "Eklenecek adim sayisi (or. 5000)"
+                      hint = "Toplam adim (or. 1000)"
                       inputType = InputType.TYPE_CLASS_NUMBER
                   }
                   val bPerm = Button(this).apply { text = "1) Izin ver" }
-                  val bAdd = Button(this).apply { text = "2) Adim ekle" }
+                  val bStart = Button(this).apply { text = "2) Yuruyusu baslat" }
+                  val bStop = Button(this).apply { text = "Durdur" }
                   val bShow = Button(this).apply { text = "Bugunku toplami goster" }
-                  listOf(input, bPerm, bAdd, bShow, status).forEach { root.addView(it) }
+                  val bDel = Button(this).apply { text = "Benim ekledigim adimlari sil" }
+                  listOf(input, bPerm, bStart, bStop, bShow, bDel, status).forEach { root.addView(it) }
                   setContentView(root)
+
+                  lifecycleScope.launch {
+                      SimState.text.collect { status.text = it }
+                  }
 
                   when (HealthConnectClient.getSdkStatus(this)) {
                       HealthConnectClient.SDK_AVAILABLE -> client = HealthConnectClient.getOrCreate(this)
-                      else -> status.text = "Health Connect yok ya da guncelleme gerekiyor. Play Store'dan 'Health Connect' kur/guncelle."
+                      else -> SimState.text.value =
+                          "Health Connect yok ya da guncelleme gerekiyor. Play Store'dan 'Health Connect' kur/guncelle."
                   }
 
                   bPerm.setOnClickListener { requestPerms.launch(perms) }
-                  bAdd.setOnClickListener {
+
+                  bStart.setOnClickListener {
                       val n = input.text.toString().toLongOrNull()
-                      if (n == null || n <= 0) { status.text = "Gecerli bir sayi gir."; return@setOnClickListener }
+                      if (n == null || n < 50L) {
+                          SimState.text.value = "En az 50 adim gir."
+                          return@setOnClickListener
+                      }
                       lifecycleScope.launch {
-                          try { addSteps(n); status.text = "$n adim eklendi."; }
-                          catch (e: Exception) { status.text = "Hata: ${e.message}" }
+                          try {
+                              val c = client ?: throw IllegalStateException("Health Connect hazir degil")
+                              val granted = c.permissionController.getGrantedPermissions()
+                              if (!granted.containsAll(perms)) {
+                                  SimState.text.value = "Once 'Izin ver'e bas."
+                                  return@launch
+                              }
+                              val i = Intent(this@MainActivity, StepService::class.java).putExtra("total", n)
+                              startForegroundService(i)
+                          } catch (e: Exception) {
+                              SimState.text.value = "Hata: ${e.message}"
+                          }
                       }
                   }
+
+                  bStop.setOnClickListener {
+                      val i = Intent(this, StepService::class.java).setAction(StepService.ACTION_STOP)
+                      startService(i)
+                  }
+
                   bShow.setOnClickListener {
                       lifecycleScope.launch {
-                          try { status.text = "Bugun toplam: ${todayTotal()} adim" }
-                          catch (e: Exception) { status.text = "Hata: ${e.message}" }
+                          try {
+                              val c = client ?: throw IllegalStateException("Health Connect hazir degil")
+                              val res = c.aggregate(
+                                  AggregateRequest(
+                                      metrics = setOf(StepsRecord.COUNT_TOTAL),
+                                      timeRangeFilter = TimeRangeFilter.between(
+                                          LocalDate.now().atStartOfDay(), LocalDateTime.now()
+                                      )
+                                  )
+                              )
+                              val total = res[StepsRecord.COUNT_TOTAL] ?: 0L
+                              val src = res.dataOrigins.joinToString(", ") { it.packageName }
+                              SimState.text.value = "Bugun toplam: $total adim\nKaynaklar: $src"
+                          } catch (e: Exception) {
+                              SimState.text.value = "Hata: ${e.message}"
+                          }
+                      }
+                  }
+
+                  bDel.setOnClickListener {
+                      lifecycleScope.launch {
+                          try {
+                              val c = client ?: throw IllegalStateException("Health Connect hazir degil")
+                              c.deleteRecords(
+                                  StepsRecord::class,
+                                  TimeRangeFilter.between(Instant.EPOCH, Instant.now().plusSeconds(3600))
+                              )
+                              SimState.text.value = "Bu uygulamanin ekledigi adimlar silindi."
+                          } catch (e: Exception) {
+                              SimState.text.value = "Hata: ${e.message}"
+                          }
                       }
                   }
               }
-
-              private suspend fun addSteps(total: Long) {
-                  val c = client ?: throw IllegalStateException("Health Connect hazir degil")
-                  val zone = ZoneId.systemDefault()
-                  val now = Instant.now()
-                  val offset = zone.rules.getOffset(now)
-                  val chunks = (total / 150).coerceIn(1, 48).toInt()
-                  val base = total / chunks
-                  val rem = total % chunks
-                  val records = (0 until chunks).mapNotNull { i ->
-                      val count = base + if (i < rem) 1 else 0
-                      if (count <= 0L) return@mapNotNull null
-                      val end = now.minusSeconds(180L * i)
-                      val start = end.minusSeconds(180)
-                      StepsRecord(
-                          count = count,
-                          startTime = start, startZoneOffset = offset,
-                          endTime = end, endZoneOffset = offset,
-                          metadata = Metadata.manualEntry()
-                      )
-                  }
-                  c.insertRecords(records)
-              }
-
-              private suspend fun todayTotal(): Long {
-                  val c = client ?: throw IllegalStateException("Health Connect hazir degil")
-                  val res = c.aggregate(
-                      AggregateRequest(
-                          metrics = setOf(StepsRecord.COUNT_TOTAL),
-                          timeRangeFilter = TimeRangeFilter.between(
-                              LocalDate.now().atStartOfDay(), LocalDateTime.now()
-                          )
-                      )
-                  )
-                  return res[StepsRecord.COUNT_TOTAL] ?: 0L
-              }
           }
-          EOF_KT
+          EOF_F5
 
       - name: Derle
         run: gradle -p proj assembleDebug -Pandroid.useAndroidX=true --no-daemon
