@@ -48,15 +48,18 @@ jobs:
               id("com.android.application")
               id("org.jetbrains.kotlin.android")
           }
+          val customId = project.findProperty("appId") as String?
+
           android {
               namespace = "com.example.stepwriter"
               compileSdk = 36
               defaultConfig {
-                  applicationId = (project.findProperty("appId") as String?) ?: "com.example.stepwriter"
+                  applicationId = customId ?: "com.example.stepwriter"
+                  manifestPlaceholders["appLabel"] = if (customId != null) "Fit" else "Step Writer"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 4
-                  versionName = "2.2"
+                  versionCode = 5
+                  versionName = "2.3"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -84,7 +87,7 @@ jobs:
                   <package android:name="com.google.android.apps.healthdata" />
               </queries>
               <application
-                  android:label="Step Writer"
+                  android:label="${appLabel}"
                   android:theme="@android:style/Theme.DeviceDefault.Light">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
@@ -167,6 +170,7 @@ jobs:
                       return START_NOT_STICKY
                   }
                   val total = intent?.getLongExtra("total", 0L) ?: 0L
+                  val speed = (intent?.getDoubleExtra("speed", 1.0) ?: 1.0).coerceIn(1.0, 50.0)
                   if (total <= 0L) {
                       stopSelf()
                       return START_NOT_STICKY
@@ -189,7 +193,7 @@ jobs:
                   job?.cancel()
                   job = scope.launch {
                       try {
-                          simulate(total)
+                          simulate(total, speed)
                       } catch (e: Exception) {
                           finish("Hata: ${e.message}")
                       }
@@ -197,7 +201,7 @@ jobs:
                   return START_NOT_STICKY
               }
 
-              private suspend fun simulate(total: Long) {
+              private suspend fun simulate(total: Long, speed: Double) {
                   val client = HealthConnectClient.getOrCreate(this)
                   val rnd = Random()
                   val zone = ZoneId.systemDefault()
@@ -214,7 +218,7 @@ jobs:
                   SimState.text.value = "Basladi: 0 / $total"
 
                   while (done < total) {
-                      delay(15_000L + rnd.nextInt(10_000))
+                      delay(((15_000L + rnd.nextInt(10_000)) / speed).toLong().coerceAtLeast(1_000L))
                       val now = Instant.now()
                       cadence = (cadence + rnd.nextGaussian() * 3.0).coerceIn(88.0, 124.0)
 
@@ -225,7 +229,7 @@ jobs:
                       }
 
                       val secs = Duration.between(lastEnd, now).toMillis() / 1000.0
-                      carry += cadence * secs / 60.0 + rnd.nextGaussian() * 1.5
+                      carry += cadence * speed * secs / 60.0 + rnd.nextGaussian() * 1.5
                       var n = Math.floor(carry).toLong()
                       if (n <= 0L) continue
                       if (n > total - done) n = total - done
@@ -298,6 +302,8 @@ jobs:
           import androidx.health.connect.client.PermissionController
           import androidx.health.connect.client.permission.HealthPermission
           import androidx.health.connect.client.records.StepsRecord
+          import androidx.health.connect.client.records.metadata.Device
+          import androidx.health.connect.client.records.metadata.Metadata
           import androidx.health.connect.client.request.AggregateRequest
           import androidx.health.connect.client.time.TimeRangeFilter
           import androidx.lifecycle.lifecycleScope
@@ -305,6 +311,7 @@ jobs:
           import java.time.Instant
           import java.time.LocalDate
           import java.time.LocalDateTime
+          import java.time.ZoneId
 
           class MainActivity : ComponentActivity() {
 
@@ -314,6 +321,7 @@ jobs:
               )
               private lateinit var status: TextView
               private lateinit var input: EditText
+              private lateinit var speedInput: EditText
               private var client: HealthConnectClient? = null
 
               private val notifPerm = registerForActivityResult(
@@ -330,6 +338,34 @@ jobs:
                   }
               }
 
+              private suspend fun addFast(total: Long) {
+                  val c = client ?: throw IllegalStateException("Health Connect hazir degil")
+                  val granted = c.permissionController.getGrantedPermissions()
+                  if (!granted.containsAll(perms)) throw IllegalStateException("Once 'Izin ver'e bas.")
+                  val now = Instant.now()
+                  val offset = ZoneId.systemDefault().rules.getOffset(now)
+                  val device = Device(
+                      manufacturer = Build.MANUFACTURER,
+                      model = Build.MODEL,
+                      type = Device.TYPE_PHONE
+                  )
+                  val perWindow = 20_000L
+                  val windows = ((total + perWindow - 1) / perWindow).toInt()
+                  val records = (0 until windows).map { i ->
+                      val count = if (i < windows - 1) perWindow else total - perWindow * (windows - 1)
+                      val end = now.minusSeconds(60L * i)
+                      StepsRecord(
+                          count = count,
+                          startTime = end.minusSeconds(60),
+                          startZoneOffset = offset,
+                          endTime = end,
+                          endZoneOffset = offset,
+                          metadata = Metadata.unknownRecordingMethod(device = device)
+                      )
+                  }
+                  records.chunked(500).forEach { c.insertRecords(it) }
+              }
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   val pad = (24 * resources.displayMetrics.density).toInt()
@@ -342,12 +378,17 @@ jobs:
                       hint = "Toplam adim (or. 1000)"
                       inputType = InputType.TYPE_CLASS_NUMBER
                   }
+                  speedInput = EditText(this).apply {
+                      hint = "Hiz carpani (1 = gercek, or. 10)"
+                      inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                  }
                   val bPerm = Button(this).apply { text = "1) Izin ver" }
                   val bStart = Button(this).apply { text = "2) Yuruyusu baslat" }
+                  val bFast = Button(this).apply { text = "Hizli ekle (hemen)" }
                   val bStop = Button(this).apply { text = "Durdur" }
                   val bShow = Button(this).apply { text = "Bugunku toplami goster" }
                   val bDel = Button(this).apply { text = "Benim ekledigim adimlari sil" }
-                  listOf(input, bPerm, bStart, bStop, bShow, bDel, status).forEach { root.addView(it) }
+                  listOf(input, speedInput, bPerm, bStart, bFast, bStop, bShow, bDel, status).forEach { root.addView(it) }
                   setContentView(root)
 
                   lifecycleScope.launch {
@@ -376,8 +417,27 @@ jobs:
                                   SimState.text.value = "Once 'Izin ver'e bas."
                                   return@launch
                               }
-                              val i = Intent(this@MainActivity, StepService::class.java).putExtra("total", n)
+                              val sp = speedInput.text.toString().toDoubleOrNull() ?: 1.0
+                              val i = Intent(this@MainActivity, StepService::class.java)
+                                  .putExtra("total", n)
+                                  .putExtra("speed", sp)
                               startForegroundService(i)
+                          } catch (e: Exception) {
+                              SimState.text.value = "Hata: ${e.message}"
+                          }
+                      }
+                  }
+
+                  bFast.setOnClickListener {
+                      val n = input.text.toString().toLongOrNull()
+                      if (n == null || n <= 0L) {
+                          SimState.text.value = "Gecerli bir sayi gir."
+                          return@setOnClickListener
+                      }
+                      lifecycleScope.launch {
+                          try {
+                              addFast(n)
+                              SimState.text.value = "$n adim hemen eklendi."
                           } catch (e: Exception) {
                               SimState.text.value = "Hata: ${e.message}"
                           }
