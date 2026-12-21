@@ -24,6 +24,7 @@ jobs:
         run: |
           mkdir -p proj/app/src/main/java/com/example/stepwriter
           cd proj
+
           cat > settings.gradle.kts <<'EOF_F0'
           pluginManagement {
               repositories { google(); mavenCentral(); gradlePluginPortal() }
@@ -54,8 +55,8 @@ jobs:
                   applicationId = "com.example.stepwriter"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "2.0"
+                  versionCode = 3
+                  versionName = "2.1"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -239,7 +240,7 @@ jobs:
                                   startZoneOffset = offset,
                                   endTime = now,
                                   endZoneOffset = offset,
-                                  metadata = Metadata.autoRecorded(device)
+                                  metadata = Metadata.unknownRecordingMethod(device = device)
                               )
                           )
                       )
