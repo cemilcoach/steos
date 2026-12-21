@@ -52,11 +52,11 @@ jobs:
               namespace = "com.example.stepwriter"
               compileSdk = 36
               defaultConfig {
-                  applicationId = "com.example.stepwriter"
+                  applicationId = (project.findProperty("appId") as String?) ?: "com.example.stepwriter"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 3
-                  versionName = "2.1"
+                  versionCode = 4
+                  versionName = "2.2"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -428,15 +428,18 @@ jobs:
           }
           EOF_F5
 
-      - name: Derle
-        run: gradle -p proj assembleDebug -Pandroid.useAndroidX=true --no-daemon
+      - name: Derle (iki surum)
+        run: |
+          gradle -p proj assembleDebug -Pandroid.useAndroidX=true --no-daemon
+          cp proj/app/build/outputs/apk/debug/app-debug.apk StepWriter.apk
+          gradle -p proj assembleDebug -Pandroid.useAndroidX=true -PappId=com.google.android.apps.fitness --no-daemon
+          cp proj/app/build/outputs/apk/debug/app-debug.apk StepWriterFit.apk
 
       - name: Release olarak yayinla (telefondan indirmek icin)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp proj/app/build/outputs/apk/debug/app-debug.apk StepWriter.apk
-          gh release create "build-${{ github.run_number }}" StepWriter.apk \
+          gh release create "build-${{ github.run_number }}" StepWriter.apk StepWriterFit.apk \
             --repo "${{ github.repository }}" \
             --title "Step Writer build ${{ github.run_number }}" \
-            --notes "Debug APK"
+            --notes "StepWriter.apk: normal. StepWriterFit.apk: paket adi com.google.android.apps.fitness"
