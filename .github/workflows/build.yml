@@ -58,8 +58,8 @@ jobs:
                   manifestPlaceholders["appLabel"] = if (customId != null) "Fit" else "Step Writer"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 5
-                  versionName = "2.3"
+                  versionCode = 6
+                  versionName = "2.4"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -116,7 +116,57 @@ jobs:
           </manifest>
           EOF_F3
 
-          cat > app/src/main/java/com/example/stepwriter/StepService.kt <<'EOF_F4'
+          cat > app/src/main/java/com/example/stepwriter/Gaps.kt <<'EOF_F4'
+          package com.example.stepwriter
+
+          import androidx.health.connect.client.HealthConnectClient
+          import androidx.health.connect.client.records.StepsRecord
+          import androidx.health.connect.client.request.ReadRecordsRequest
+          import androidx.health.connect.client.time.TimeRangeFilter
+          import java.time.Duration
+          import java.time.Instant
+
+          object Gaps {
+              /**
+               * [from, to] araliginda, diger uygulamalarin adim kayitlariyla cakismayan
+               * bos zaman dilimlerini eskiden yeniye dogru dondurur.
+               * Health Connect ayni zamandaki kayitlardan sadece en yuksek oncelikliyi saydigi
+               * icin adimlari yalnizca bos dilimlere yazmak gerekir.
+               */
+              suspend fun free(
+                  c: HealthConnectClient,
+                  from: Instant,
+                  to: Instant
+              ): List<Pair<Instant, Instant>> {
+                  val occupied = ArrayList<Pair<Instant, Instant>>()
+                  var token: String? = null
+                  do {
+                      val resp = c.readRecords(
+                          ReadRecordsRequest(
+                              recordType = StepsRecord::class,
+                              timeRangeFilter = TimeRangeFilter.between(from, to),
+                              pageToken = token
+                          )
+                      )
+                      resp.records.forEach { occupied.add(it.startTime to it.endTime) }
+                      token = resp.pageToken
+                  } while (!token.isNullOrEmpty())
+
+                  occupied.sortBy { it.first }
+                  val out = ArrayList<Pair<Instant, Instant>>()
+                  var cur = from
+                  for ((s, e) in occupied) {
+                      val end = if (s.isBefore(to)) s else to
+                      if (end.isAfter(cur)) out.add(cur to end)
+                      if (e.isAfter(cur)) cur = e
+                  }
+                  if (cur.isBefore(to)) out.add(cur to to)
+                  return out.filter { Duration.between(it.first, it.second).seconds >= 5 }
+              }
+          }
+          EOF_F4
+
+          cat > app/src/main/java/com/example/stepwriter/StepService.kt <<'EOF_F5'
           package com.example.stepwriter
 
           import android.app.Notification
@@ -228,27 +278,48 @@ jobs:
                           continue
                       }
 
-                      val secs = Duration.between(lastEnd, now).toMillis() / 1000.0
-                      carry += cadence * speed * secs / 60.0 + rnd.nextGaussian() * 1.5
+                      // Diger uygulamalarin kayitlariyla cakismayan bos dilimleri bul.
+                      // Okuma basarisiz olursa (arka plan kisiti) tum araligi kullan.
+                      val free: List<Pair<Instant, Instant>> = try {
+                          Gaps.free(client, lastEnd, now)
+                      } catch (e: Exception) {
+                          listOf(lastEnd to now)
+                      }
+                      val freeMs = free.sumOf { Duration.between(it.first, it.second).toMillis() }
+                      if (freeMs <= 0L) {
+                          lastEnd = now
+                          continue
+                      }
+
+                      carry += cadence * speed * (freeMs / 1000.0) / 60.0 + rnd.nextGaussian() * 1.5
                       var n = Math.floor(carry).toLong()
                       if (n <= 0L) continue
                       if (n > total - done) n = total - done
                       carry -= n.toDouble()
 
                       val offset = zone.rules.getOffset(now)
-                      client.insertRecords(
-                          listOf(
-                              StepsRecord(
-                                  count = n,
-                                  startTime = lastEnd,
-                                  startZoneOffset = offset,
-                                  endTime = now,
-                                  endZoneOffset = offset,
-                                  metadata = Metadata.unknownRecordingMethod(device = device)
+                      var left = n
+                      val recs = ArrayList<StepsRecord>()
+                      free.forEachIndexed { idx, iv ->
+                          val ms = Duration.between(iv.first, iv.second).toMillis()
+                          val part = if (idx == free.lastIndex) left else n * ms / freeMs
+                          val cnt = if (part > left) left else part
+                          if (cnt > 0L) {
+                              recs.add(
+                                  StepsRecord(
+                                      count = cnt,
+                                      startTime = iv.first,
+                                      startZoneOffset = offset,
+                                      endTime = iv.second,
+                                      endZoneOffset = offset,
+                                      metadata = Metadata.unknownRecordingMethod(device = device)
+                                  )
                               )
-                          )
-                      )
-                      done += n
+                              left -= cnt
+                          }
+                      }
+                      if (recs.isNotEmpty()) client.insertRecords(recs)
+                      done += n - left
                       lastEnd = now
 
                       val msg = "Adim: $done / $total"
@@ -282,9 +353,9 @@ jobs:
                   super.onDestroy()
               }
           }
-          EOF_F4
+          EOF_F5
 
-          cat > app/src/main/java/com/example/stepwriter/MainActivity.kt <<'EOF_F5'
+          cat > app/src/main/java/com/example/stepwriter/MainActivity.kt <<'EOF_F6'
           package com.example.stepwriter
 
           import android.Manifest
@@ -350,19 +421,35 @@ jobs:
                       type = Device.TYPE_PHONE
                   )
                   val perWindow = 20_000L
-                  val windows = ((total + perWindow - 1) / perWindow).toInt()
-                  val records = (0 until windows).map { i ->
-                      val count = if (i < windows - 1) perWindow else total - perWindow * (windows - 1)
-                      val end = now.minusSeconds(60L * i)
+                  val need = ((total + perWindow - 1) / perWindow).toInt()
+                  val dayStart = LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toInstant()
+                  // Bugun diger uygulamalarin kayitlariyla cakismayan bos dilimler (eskiden yeniye).
+                  val gaps = Gaps.free(c, dayStart, now)
+                  // En yeni bos dilimlerden baslayarak 60 sn'lik pencereler ayir.
+                  val slots = ArrayList<Pair<Instant, Instant>>()
+                  for (g in gaps.reversed()) {
+                      var end = g.second
+                      while (end.isAfter(g.first) && slots.size < need) {
+                          val cand = end.minusSeconds(60)
+                          val start = if (cand.isAfter(g.first)) cand else g.first
+                          slots.add(start to end)
+                          end = start
+                      }
+                      if (slots.size >= need) break
+                  }
+                  if (slots.isEmpty()) throw IllegalStateException("Bugun bos zaman dilimi yok.")
+                  val base = total / slots.size
+                  val rem = total % slots.size
+                  val records = slots.mapIndexed { i, sl ->
                       StepsRecord(
-                          count = count,
-                          startTime = end.minusSeconds(60),
+                          count = base + if (i < rem) 1 else 0,
+                          startTime = sl.first,
                           startZoneOffset = offset,
-                          endTime = end,
+                          endTime = sl.second,
                           endZoneOffset = offset,
                           metadata = Metadata.unknownRecordingMethod(device = device)
                       )
-                  }
+                  }.filter { it.count > 0L }
                   records.chunked(500).forEach { c.insertRecords(it) }
               }
 
@@ -486,7 +573,7 @@ jobs:
                   }
               }
           }
-          EOF_F5
+          EOF_F6
 
       - name: Derle (iki surum)
         run: |
