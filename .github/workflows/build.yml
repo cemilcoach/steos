@@ -2,6 +2,8 @@ name: Build Step Writer APK
 
 on:
   push:
+    paths:
+      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 permissions:
